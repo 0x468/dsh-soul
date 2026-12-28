@@ -10,8 +10,8 @@
  *      而不是插件真正 import 到的那个包的版本。
  *   3. 用 `semver.satisfies(runtimeVersion, range, { includePrerelease: true })` 判定。
  *      `includePrerelease` 带来两个后果：
- *        - `^0.1.1-rc.2` 的隐含上界是 `<0.2.0-0`，因此**挡不住** 0.2.x 线；
- *        - range 必须显式覆盖对方的 [major,minor,patch]，否则同线上的 prerelease 也不匹配。
+ *        - `^0.1.1-rc.2` 的隐含上界是 `<0.2.0-0`，因此会拒绝 0.2.x 线；
+ *        - 用 <0.5.0-0 排除下一条线的所有预发布版本。
  *
  * 不通过时 DSH 会拒绝装载，并在插件管理器里给出
  * 「{插件} 与 DSH {版本} 不兼容（要求 {peer}）」。因此 DSH 升级后应重跑本脚本。
@@ -38,7 +38,7 @@ import { skipExit, skipNote, assertCount } from './lib/skip-report.mjs'
 // 定位到 DSH 时本脚本会跑出的检查数（peer 范围判定 + 运行时符号抽查 + 注入来源契约）。
 // 各环境解析到的子包数量可能略有出入，因此这里只用于「跳过时如实说明少跑了多少」，
 // 不做严格相等校验。
-const NOMINAL_ASSERTIONS = 10
+const NOMINAL_ASSERTIONS = 19
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PKG_DIR = resolve(HERE, '..')
@@ -242,6 +242,23 @@ async function main() {
   }
   const mode = evalFn ? 'DSH 原生 evaluatePluginCompatibility' : satisfies ? '宿主 semver' : '内置最小实现'
 
+  // Version admission only. A matched range says nothing about behavior.
+  const versions = ['0.2.2', '0.3.0-rc.1', '0.3.0', '0.4.0-alpha.1', '0.4.0-rc.1',
+    '0.4.0', '0.4.1', '0.5.0-alpha.1', '0.5.0']
+  for (const version of versions) {
+    const allow = !version.startsWith('0.5.')
+    for (const name of ['@deepseek-ai/dsh-llm', '@deepseek-ai/dsh-tools']) {
+      const range = peers[name]
+      if (!range) throw new Error('缺失 peer ' + name)
+      const accepted = evalFn
+        ? evalFn({ name: MANIFEST.name, version: MANIFEST.version, peerDependencies: { [name]: range } }, {}, version) === undefined
+        : (satisfies || satisfiesFallback)(version, range)
+      if (accepted !== allow) throw new Error(name + ' 版本边界错误：' + version)
+    }
+    passed += 1
+    console.log('  ✓ ' + version + (allow ? ' 允许' : ' 拒绝'))
+  }
+
   console.log('判定')
   const failures = []
   for (const [name, range] of Object.entries(peers)) {
@@ -263,7 +280,7 @@ async function main() {
   console.log(`  （判定方式：${mode}）`)
 
   console.log('')
-  console.log('运行时符号抽查（DSH 不做这层校验，仅作预警）')
+  console.log('运行时符号抽查（缺少必要符号即失败）')
   let symbolMissing = 0
   const audits = [
     ['@deepseek-ai/dsh-llm', ['createUserMessage']],
@@ -394,9 +411,8 @@ async function main() {
   // 声明数按未执行项下修，与 verify-store「inode 缺失时 18→17」同一口径。
   const declared = NOMINAL_ASSERTIONS - skipped
   const countOk = assertCount('verify-compat', passed, declared)
-  if (failures.length === 0 && contractFailures === 0 && countOk && strictSkips === 0) {
+  if (failures.length === 0 && contractFailures === 0 && symbolMissing === 0 && countOk && strictSkips === 0) {
     console.log('结果：兼容。')
-    if (symbolMissing > 0) console.log(`注意：仍有 ${symbolMissing} 个运行时符号缺失，需同步适配代码。`)
     if (skipped > 0) console.log(`注意：本次有 ${skipped} 项因环境能力缺失未执行（详见上方 ⚠ 行），跳过不等于通过。`)
     process.exit(0)
   }
