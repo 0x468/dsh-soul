@@ -21,7 +21,7 @@ import { join, dirname } from 'node:path'
 import { zstdDecompressSync } from 'node:zlib'
 import { homedir } from 'node:os'
 import { createRequire } from 'node:module'
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import {
   MAX_ART_BODY_BYTES,
   MAX_ART_BYTES,
@@ -156,11 +156,12 @@ import {
   validateWorkspaceBinding
 } from './lib/workspace-scope.mjs'
 import { createInjectionSource } from './lib/injection.mjs'
-import { encodeSessionDirName, matchSessionDirsToWorkspaces, pathCompareKey } from './lib/session-dir.mjs'
+import { normalizeSessionId, storedId, workspaceActivity, workspaceIndex, workspaceMembers, workspacePath } from './lib/workspace-host.mjs'
 import {
   declaredPersonaFields,
   hasSubagentPersona,
   isSubagentAgent,
+  isSubagentHeader,
   resolveSubagentConfig,
   subagentInheritsPersona
 } from './lib/subagent-scope.mjs'
@@ -1158,7 +1159,7 @@ function injectPromptToAllAgents(ctx, config) {
     // 「你是一个搞笑的人」（全局特质）—— 用户报的就是这两行打架。
     const sessionId = sessionIdOfAgent(agent)
     // 索引缺席（诊断装配 / 会话未归属任何工作区）时为 null ⇒ 自然退回目录层，与装配同形。
-    const workspaceId = sessionId === null ? null : (sessionWorkspaceIndex.get(sessionId) || null)
+    const workspaceId = sessionId === null ? null : (sessionWorkspaceIndex.get(normalizeSessionId(sessionId)) || null)
     // 与装配侧走**同一个** resolvePromptForAgent（含子代理分岔）。
     const resolved = resolvePromptForAgent(
       config,
@@ -1413,36 +1414,21 @@ let workspaceIndexBuiltAt = null
 // `sessionIds` 是 getter，每次访问都会过滤一遍（宿主内部按 candidateMatches 校验），
 // 因此这里只遍历一次并把结果拍平成 Map，绝不把这个 getter 存下来反复问。
 function rebuildWorkspaceIndex(ctx) {
-  const registry = ctx.get('workspaceRegistry')
-  if (!registry || typeof registry.list !== 'function') {
-    // 服务缺席不是错误：没有它就只能走 cwd 回退，而那正是 0.8.1 的语义。
-    return false
-  }
-
   let listed
   try {
+    const registry = ctx.get('workspaceRegistry')
+    if (!registry || typeof registry.list !== 'function') {
+      sessionWorkspaceIndex.clear()
+      return false
+    }
     listed = registry.list()
-  } catch {
+  } catch (err) {
+    sessionWorkspaceIndex.clear()
+    warnOnce(ctx, 'workspace-index', 'dsh-soul 工作区索引：' + String(err))
     return false
   }
 
-  const next = new Map()
-  for (const workspace of Array.isArray(listed) ? listed : []) {
-    const id = workspace && workspace.id !== undefined ? String(workspace.id) : ''
-    if (id === '') continue
-    let sessionIds
-    try {
-      sessionIds = workspace.sessionIds
-    } catch {
-      // 单个工作区的 getter 抛错不该让整张索引失败（宿主注释：候选会话可能已被移出）
-      continue
-    }
-    for (const sessionId of Array.isArray(sessionIds) ? sessionIds : []) {
-      next.set(String(sessionId), id)
-    }
-  }
-
-  sessionWorkspaceIndex = next
+  sessionWorkspaceIndex = workspaceIndex(Array.isArray(listed) ? listed : [])
   workspaceIndexBuiltAt = new Date().toISOString()
   return true
 }
@@ -1941,6 +1927,9 @@ function registerQuoteBinding(ctx) {
     // 宿主自己也是靠 source.kind 区分的：createUserMessage({ source: {kind:"user"} })，
     // messageDefinition.start 里对 source.kind !== "user" 走的是另一条渲染路径。
     if (event === null || event === undefined) return
+    if (event.type === 'session/title' || event.type === 'user/message') {
+      sessionTitleCache.delete(normalizeSessionId(session?.id ?? session?.header?.id))
+    }
     if (event.type !== 'user/message') return
     if (event.surfaceOp !== 'append') return
     const source = event.data && event.data.source
@@ -3029,33 +3018,16 @@ function enqueueBindingsWrite(task) {
  *
  * @returns {boolean} true = 确实没有对话
  */
-function looksLikeBlankSession(dir, sessionId) {
-  if (typeof dir !== 'string' || !existsSync(dir)) return false
-  let file = null
-  try {
-    for (const f of readdirSync(dir, { withFileTypes: true })) {
-      if (!f.isFile() || !f.name.startsWith('session')) continue
-      const full = join(dir, f.name)
-      if (file === null) file = full
-      else if (f.name.includes('v4')) file = full
-    }
-  } catch {
-    return false
-  }
-  if (file === null) return false
-
+function looksLikeBlankSession(file, sessionId, ms) {
+  ensureBlankCacheLoaded()
+  const cacheKey = String(sessionId || '') + '|' + ms
+  if (blankSessionCache.has(cacheKey)) return blankSessionCache.get(cacheKey)
   let buf
   try {
     buf = readFileSync(file)
   } catch {
     return false
   }
-
-  ensureBlankCacheLoaded()
-  // 缓存命中：同一会话的日志没变过（mtime 相同）就直接用上次结论。
-  // 判空要逐帧解压，34 个会话实测 365-627ms —— 全在点开面板的关键路径上。
-  const cacheKey = String(sessionId || '') + '|' + String(statSync(file).mtimeMs)
-  if (blankSessionCache.has(cacheKey)) return blankSessionCache.get(cacheKey)
   const remember = (verdict) => {
     blankSessionCache.set(cacheKey, verdict)
     // 攒几次再落盘：单次写文件比解压还贵，不能每个会话都写一遍。
@@ -3153,142 +3125,6 @@ function hasMessageEvent(text) {
 }
 
 /**
- * 扫描宿主的会话目录，得出**每个工作区的最近活跃时间**。
- *
- * 为什么必须这么做：宿主的 workspaceRegistry.list() 只给 id/title/path/sessionIds，
- * **没有任何时间字段**（实测确认）。而总览页要按「最近活跃」排序工作区，
- * 唯一的可靠来源是会话文件的 mtime —— 会话按工作区目录分文件夹存放：
- *
- *   $DSH_HOME/sessions/--D-AliuProject-dsh-plugin--/<sessionId>/session.v4.jsonl.zstd
- *
- * 匹配方式：把工作区 path **正向编码**成目录名再精确比较（见 lib/session-dir.mjs
- * 的说明 —— 反向解码有损，dsh-plugin 会被解成 dsh\plugin）。
- *
- * 任何一步失败都不抛错：排序是锦上添花，不能因为读不到目录就让整页打不开。
- *
- * @returns {{ byWorkspace: Map<string, number>, scanned: boolean, reason: string|null }}
- *   byWorkspace — workspaceId → 最近活跃的毫秒时间戳
- *   scanned     — 是否真的扫过（false 时 byWorkspace 为空，界面应显示「未知」）
- */
-function scanWorkspaceActivity(ctx, configPath) {
-  const out = new Map()
-  const fail = (reason) => ({ byWorkspace: out, scanned: false, reason })
-
-  let registry
-  try {
-    registry = ctx.get('workspaceRegistry')
-  } catch {
-    return fail('workspaceRegistry 不可用')
-  }
-  if (!registry || typeof registry.list !== 'function') return fail('workspaceRegistry 不可用')
-
-  let workspaces
-  try {
-    workspaces = registry.list()
-  } catch (err) {
-    return fail(`列出工作区失败：${String((err && err.message) || err)}`)
-  }
-  if (!Array.isArray(workspaces) || workspaces.length === 0) {
-    return { byWorkspace: out, scanned: true, reason: null }
-  }
-
-  // 会话根目录与 soul-config.json 同级（$DSH_HOME/sessions）
-  const sessionsRoot = join(dirname(configPath), 'sessions')
-  if (!existsSync(sessionsRoot)) {
-    // 目录不存在不是错误：可能从没跑过会话。如实标记「扫过了，但没数据」
-    return { byWorkspace: out, scanned: true, reason: null }
-  }
-
-  let dirNames
-  try {
-    dirNames = readdirSync(sessionsRoot, { withFileTypes: true })
-      .filter((e) => e.isDirectory())
-      .map((e) => e.name)
-  } catch (err) {
-    return fail(`读取会话目录失败：${String((err && err.message) || err)}`)
-  }
-
-  // 工作区 id → path
-  const pathOfId = new Map()
-  const paths = []
-  for (const ws of workspaces) {
-    const id = ws && ws.id !== undefined ? String(ws.id) : ''
-    const p = ws && typeof ws.path === 'string' ? ws.path : ''
-    if (id === '' || p === '') continue
-    pathOfId.set(id, p)
-    paths.push(p)
-  }
-  if (paths.length === 0) return { byWorkspace: out, scanned: true, reason: null }
-
-  // 目录名 → 工作区 path（正向编码精确匹配）
-  const dirToPath = matchSessionDirsToWorkspaces(dirNames, paths)
-  if (dirToPath.size === 0) return { byWorkspace: out, scanned: true, reason: null }
-
-  // path → id（用于回填）
-  const idOfPath = new Map()
-  for (const [id, p] of pathOfId) {
-    const key = pathCompareKey(p)
-    if (!idOfPath.has(key)) idOfPath.set(key, id)
-  }
-
-  for (const [dir, wsPath] of dirToPath) {
-    const id = idOfPath.get(pathCompareKey(wsPath))
-    if (id === undefined) continue
-    const newest = newestMtimeUnder(join(sessionsRoot, dir))
-    if (newest === null) continue
-    const prev = out.get(id)
-    if (prev === undefined || newest > prev) out.set(id, newest)
-  }
-
-  return { byWorkspace: out, scanned: true, reason: null }
-}
-
-/**
- * 取一个目录下（递归两层：工作区目录 → 会话目录 → 文件）最新文件的 mtime。
- *
- * 只递归两层就够了（结构固定为 <工作区>/<会话>/<文件>），不做无界遍历 ——
- * 会话目录下可能有几百个会话，但每层只 stat 目录本身与文件，成本可控。
- *
- * @returns {number|null} 毫秒时间戳；读不到返回 null（不抛错）
- */
-/**
- * 取一个目录下最新**文件**的 mtime。
- *
- * ⚠️ 与会话目录结构有关：`<工作区>/<会话 id>/session.v4.jsonl.zstd` ——
- * 会话目录里直接就是文件。所以这里只看文件，不看子目录。
- * 曾误用 newestMtimeUnder（那是给工作区目录用的，只递归子目录里的文件），
- * 结果是每个会话的活跃时间都是 null，界面上全部显示「无会话」。
- *
- * @returns {number|null} 毫秒时间戳；读不到返回 null（不抛错）
- */
-function newestMtimeInDir(dir) {
-  let newest = null
-  let entries
-  try {
-    entries = readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return null
-  }
-  for (const f of entries) {
-    if (!f.isFile()) continue
-    try {
-      const ms = statSync(join(dir, f.name)).mtimeMs
-      if (Number.isFinite(ms) && (newest === null || ms > newest)) newest = ms
-    } catch {
-      // 单个文件 stat 失败不影响整体
-    }
-  }
-  return newest
-}
-
-/** 会话目录名 → 会话 id。目录名可能带 `session-` 前缀（历史格式），剥掉。 */
-function sessionIdFromDirName(dirName) {
-  const raw = typeof dirName === 'string' ? dirName.trim() : ''
-  if (raw === '') return null
-  return raw.startsWith('session-') ? raw.slice('session-'.length) : raw
-}
-
-/**
  * 批量取会话标题。**宿主没有公开的「按 id 取标题」以外的方式** ——
  * 标题是事件流折叠出来的（foldSessionTitle），只能问 sessionQuery。
  *
@@ -3299,14 +3135,14 @@ function sessionIdFromDirName(dirName) {
  * 标题缓存：sessionId（无前缀）→ 标题。
  *
  * 标题是**折叠出来的**（要读完整事件流），单次很贵（34 个会话约 5 秒）。
- * 但它不会变 —— 同一会话的标题折叠一次就够。缓存让第二次打开面板
+ * 收到会话事件后逐条失效。缓存让第二次打开面板
  * 从数秒变成即时。
  *
  * 只在进程内缓存，不落盘：标题不是配置，丢了重新折叠即可。
  */
 const sessionTitleCache = new Map()
 
-async function readSessionTitles(ctx, ids) {
+async function readSessionTitles(ctx, ids, knownRecords) {
   const out = new Map()
   if (!Array.isArray(ids) || ids.length === 0) return out
 
@@ -3341,7 +3177,7 @@ async function readSessionTitles(ctx, ids) {
   const realIdByNorm = new Map()
   if (typeof service.listSessions === 'function') {
     try {
-      const records = await service.listSessions()
+      const records = knownRecords ?? await service.listSessions()
       for (const record of records || []) {
         const header = record && record.header
         if (!header || header.id === undefined) continue
@@ -3398,61 +3234,14 @@ async function readSessionTitles(ctx, ids) {
   }
   return out
 }
-function newestMtimeUnder(workspaceDir) {
-  let newest = null
-  const bump = (ms) => {
-    if (Number.isFinite(ms) && (newest === null || ms > newest)) newest = ms
-  }
-  let sessionDirs
+// 优先使用注册表（含 SQLite），旧宿主才回退到只读 JSON。
+function readArchivedSessionIds(registry) {
   try {
-    sessionDirs = readdirSync(workspaceDir, { withFileTypes: true })
+    const ids = registry?.archivedSessionIds
+    if (Array.isArray(ids)) return new Set(ids.map(normalizeSessionId))
   } catch {
     return null
   }
-  for (const entry of sessionDirs) {
-    if (!entry.isDirectory()) continue
-    const sessionDir = join(workspaceDir, entry.name)
-    let files
-    try {
-      files = readdirSync(sessionDir, { withFileTypes: true })
-    } catch {
-      continue
-    }
-    for (const f of files) {
-      if (!f.isFile()) continue
-      try {
-        bump(statSync(join(sessionDir, f.name)).mtimeMs)
-      } catch {
-        // 单个文件 stat 失败不影响整体
-      }
-    }
-  }
-  return newest
-}
-
-/**
- * 会话 id 的规范形式（去掉 `session-` 前缀）。
- *
- * 磁盘目录两种形式都有（`0ea71bdb-…` 与 `session-00f2c9aa-…`），
- * 而注册表统一带前缀 —— 比较前必须归一，否则同一个会话会被当成两个。
- */
-function normalizeSessionId(id) {
-  return String(id === undefined || id === null ? '' : id).replace(/^session-/, '')
-}
-
-/**
- * 归档集合。**宿主没有暴露它的读取方法**（workspaceRegistry 只有
- * archiveSession / unarchiveSession），只能读持久化状态文件。
- *
- * 位置：`$DSH_HOME/storages/workspace.json` 的 `global.archivedSessionIds`。
- * 这是宿主的内部存储格式（带 version 字段），所以：
- *   - 读不到 / 解析失败 / 结构不对 ⇒ 返回 null，调用方据此**如实说明**
- *     「归档状态未知」，而不是假装没有归档会话
- *   - 绝不写这个文件
- *
- * @returns {Set<string>|null} 规范化后的会话 id 集合；读不到返回 null
- */
-function readArchivedSessionIds() {
   const file = join(dirname(configPath()), 'storages', 'workspace.json')
   if (!existsSync(file)) return null
   try {
@@ -3466,14 +3255,14 @@ function readArchivedSessionIds() {
 }
 
 /**
- * 子代理会话的 id 集合（只取有父级的记录）。
+ * 子代理会话的 id 集合（新版按 origin / delegationDepth 判断，普通 fork 也可能有 parentSession）。
  *
  * 侧栏只列**根会话**，子代理会话挂在父会话下、单独不占一行。总览要与侧栏
  * 数量一致，就必须同样排除它们 —— 否则「工作区显示 4 个，总览列出 10 个」。
  *
  * @returns {Promise<Set<string>|null>} 读不到返回 null（调用方如实说明）
  */
-async function readChildSessionIds(ctx) {
+async function readChildSessionIds(ctx, snapshot) {
   let service
   try {
     service = ctx.get('sessionQuery')
@@ -3483,13 +3272,15 @@ async function readChildSessionIds(ctx) {
   if (!service || typeof service.listSessions !== 'function') return null
   try {
     const records = await service.listSessions()
+    if (!Array.isArray(records)) return null
+    snapshot.records = records
     const out = new Set()
     for (const record of records || []) {
       const header = record && record.header
       if (!header) continue
       // 字段名两版都认：parent / parentSessionId
       const parent = header.parent !== undefined ? header.parent : header.parentSessionId
-      if (parent === undefined || parent === null || parent === '') continue
+      if (!isSubagentHeader(header) && (parent === undefined || parent === null || parent === '')) continue
       out.add(normalizeSessionId(header.id))
     }
     return out
@@ -3504,9 +3295,9 @@ async function readChildSessionIds(ctx) {
  * 口径（逐条都是从真实数据对出来的）：
  *   1. 成员来自 `workspaceRegistry` 的 `sessionIds`（宿主持久化的归属），
  *      不是扫磁盘 —— 磁盘上有 25 个孤儿目录（会话已从工作区移除但目录还在）
- *   2. 排除归档（`archivedSessionIds`，读 storages/workspace.json）
+ *   2. 排除归档（`archivedSessionIds`，优先读注册表）
  *   3. 排除子代理会话（有父级的），侧栏不单独列它们
- *   4. 活跃时间取会话目录下最新文件的 mtime
+ *   4. 活动时间优先使用宿主投影，缺失时取独立的 JSONL 日志 mtime
  *   5. 标题向 `sessionQuery.readTitleSnapshots` 要（事件流折叠的，别处没有）
  *
  * 每一步都可能缺服务/缺文件，一律降级并在 `filtersApplied` 里如实回报 ——
@@ -3522,76 +3313,18 @@ async function readChildSessionIds(ctx) {
  *   （实测 34 个会话约 5 秒）。而标题只是锦上添花：先让面板立刻画出
  *   工作区与数量，标题由客户端随后单独补一次，用户就不必盯着「加载中」。
  */
-async function listSessionsForOverview(ctx, config, withTitles = false) {
+async function listSessionsForOverview(ctx, config, snapshot, withTitles = false) {
   const filtersApplied = { archived: false, children: false, registry: false }
 
-  let workspaces = []
-  try {
-    const registry = ctx.get('workspaceRegistry')
-    if (registry && typeof registry.list === 'function') workspaces = registry.list() || []
-  } catch {
-    workspaces = []
-  }
-  if (!Array.isArray(workspaces) || workspaces.length === 0) {
-    return { sessions: [], filtersApplied }
-  }
-  filtersApplied.registry = true
-
-  const archived = readArchivedSessionIds()
+  const { members, activity, registry } = snapshot
+  filtersApplied.registry = Boolean(registry)
+  const archived = readArchivedSessionIds(registry)
   filtersApplied.archived = archived !== null
-  const childIds = await readChildSessionIds(ctx)
+  const childIds = await readChildSessionIds(ctx, snapshot)
   filtersApplied.children = childIds !== null
 
-  const sessionsRoot = join(dirname(configPath()), 'sessions')
-
-  // 收集：工作区 → 会话 id
-  const collected = []
-  for (const ws of workspaces) {
-    const workspaceId = ws && ws.id !== undefined ? String(ws.id) : ''
-    const wsPath = ws && typeof ws.path === 'string' ? ws.path : ''
-    if (workspaceId === '' || wsPath === '') continue
-    let ids
-    try {
-      ids = ws.sessionIds
-    } catch {
-      // 单个工作区的 getter 抛错不该让整张清单失败（宿主注释：候选会话可能已被移出）
-      continue
-    }
-    if (!Array.isArray(ids) || ids.length === 0) continue
-
-    // 该工作区在磁盘上的目录（正向编码，绝不反向解码去猜）
-    const dirName = encodeSessionDirName(wsPath)
-    const baseDir = dirName === null ? null : join(sessionsRoot, dirName)
-
-    for (const raw of ids) {
-      const norm = normalizeSessionId(raw)
-      if (norm === '') continue
-      if (archived !== null && archived.has(norm)) continue
-      if (childIds !== null && childIds.has(norm)) continue
-      collected.push({
-        id: String(raw),
-        norm,
-        workspaceId,
-        baseDir
-      })
-    }
-  }
-
-  if (collected.length === 0) return { sessions: [], filtersApplied }
-
-  // 活跃时间：会话目录下最新文件（目录名两种形式都试）
-  for (const s of collected) {
-    let ms = null
-    if (s.baseDir !== null && existsSync(s.baseDir)) {
-      for (const candidate of [s.norm, 'session-' + s.norm]) {
-        const dir = join(s.baseDir, candidate)
-        if (!existsSync(dir)) continue
-        const found = newestMtimeInDir(dir)
-        if (found !== null && (ms === null || found > ms)) ms = found
-      }
-    }
-    s.lastActiveAt = ms
-  }
+  const collected = members.filter(s => !archived?.has(s.norm) && !childIds?.has(s.norm))
+  if (!collected.length) return { sessions: [], filtersApplied }
 
   // 标题：先用注册表形式，拿不到再用规范化形式（两版 id 都可能被识别）
   // withTitles=false 时整段跳过 —— 这是「点开就显示」的关键。
@@ -3601,7 +3334,7 @@ async function listSessionsForOverview(ctx, config, withTitles = false) {
     // 都是无前缀形式（磁盘目录名就是 `0ea71bdb-…`，没有 `session-`）。
     // 而工作区注册表存的是带前缀的 `session-0ea71bdb-…` —— 直接用注册表的 id
     // 去查会全部 rejected，界面于是只剩短 id（用户看到「全都显示 8 位 ID」）。
-    const found = await readSessionTitles(ctx, collected.map((s) => s.norm))
+    const found = await readSessionTitles(ctx, collected.map((s) => s.norm), snapshot.records)
     for (const [id, title] of found) {
       const norm = normalizeSessionId(id)
       if (!titles.has(norm)) titles.set(norm, title)
@@ -3623,20 +3356,13 @@ async function listSessionsForOverview(ctx, config, withTitles = false) {
     }
     // 从未对话过的会话：日志里只有系统事件，折叠不出标题。
     // 如实标成 blank，界面用「空会话」而不是一串 id 来显示。
-    let blank = false
-    if (s.baseDir !== null) {
-      for (const candidate of [s.norm, 'session-' + s.norm]) {
-        const dir = join(s.baseDir, candidate)
-        if (!existsSync(dir)) continue
-        blank = looksLikeBlankSession(dir, s.norm)
-        break
-      }
-    }
+    const artifact = activity.bySession.get(s.norm)
+    const blank = artifact?.blank ?? (artifact?.file ? looksLikeBlankSession(artifact.file, s.norm, artifact.ms) : false)
     out.push({
       id: s.id,
       title: titles.get(s.norm) || null,
       workspaceId: s.workspaceId,
-      lastActiveAt: s.lastActiveAt,
+      lastActiveAt: artifact?.ms ?? null,
       persona,
       hasOverride,
       blank,
@@ -3686,13 +3412,7 @@ function describeActiveSessions(ctx, config) {
     try {
       const registry = ctx.get('workspaceRegistry')
       if (!registry || typeof registry.list !== 'function') return map
-      for (const ws of registry.list() || []) {
-        const id = ws && ws.id !== undefined ? String(ws.id) : ''
-        if (id === '') continue
-        let ids
-        try { ids = ws.sessionIds } catch { continue }
-        for (const sid of Array.isArray(ids) ? ids : []) map.set(String(sid), id)
-      }
+      return workspaceIndex(registry.list() || [])
     } catch {
       // 建不出来就不带归属：界面会把会话归到「未归属」组，不静默丢
     }
@@ -3713,7 +3433,7 @@ function describeActiveSessions(ctx, config) {
     const id = agent && typeof agent.id === 'string' ? agent.id : null
     // 级联归属：总览页按工作区分组时要靠它。
     // 提到分支外，是因为「生效人设」的解析同样需要它 —— 工作区层不看这一格。
-    const workspaceId = id === null ? null : (wsOfSession.get(String(id)) || null)
+    const workspaceId = id === null ? null : (wsOfSession.get(normalizeSessionId(id)) || null)
     // 生效人设必须走与真实装配**同一个解析函数**（三层全链 → 部分覆盖 → findActivePersonaName）。
     // 这里原先用 `configForCwd`，等价于 `configForScope(config, cwd, null, null)` ——
     // 注释写着「与真实装配同一条路径」，而装配早已换成带工作区与会话层的版本：一句失效的
@@ -4009,16 +3729,16 @@ function registerWorkspaceRoutes(ctx) {
     //
     // 全部由**宿主**算，设置页/详情页只负责画 —— 它们拿不到 workspaceRegistry
     // （客户端侧是 `workspaces` 服务，是另一份投影）。
-    const workspaceView = async () => {
+    const workspaceView = async (snapshot) => {
       const config = await loadConfig()
-      const registry = ctx.get('workspaceRegistry')
+      let registry
+      try { registry = ctx.get('workspaceRegistry') } catch { registry = null }
       const scopes = workspaceScopesOf(config)
 
       const workspaces = []
       let indexProblem = null
-      // 最近活跃时间：宿主不提供（workspaceRegistry 无时间字段），只能扫会话目录。
-      // 扫失败不影响列表本身 —— activityProblem 会如实说明，界面显示「未知」。
-      const activity = scanWorkspaceActivity(ctx, configPath())
+      let activity = { byWorkspace: new Map(), scanned: false, reason: null }
+      let members = []
       if (!registry || typeof registry.list !== 'function') {
         indexProblem = 'workspaceRegistry 服务不可用：无法列出宿主的工作区。'
       } else {
@@ -4028,6 +3748,11 @@ function registerWorkspaceRoutes(ctx) {
         } catch (err) {
           indexProblem = `列出工作区失败：${String((err && err.message) || err)}`
         }
+        const warn = msg => warnOnce(ctx, 'workspace:' + msg, 'dsh-soul 工作区：' + msg)
+        if (!Array.isArray(listed)) listed = []
+        members = workspaceMembers(listed, warn)
+        activity = await workspaceActivity(ctx, members)
+        if (snapshot) Object.assign(snapshot, { registry, members, activity })
         // 失效判断必须用**合并后的预设库**（0.9.0-v）：内置预设不在 config.personas 里
         // （它们只存在于代码），若只查磁盘条目，绑定指向内置预设的会被误报
         // 「人设已不存在」—— 实测「自驱型协作者」「头脑风暴伙伴」都中招。
@@ -4047,7 +3772,7 @@ function registerWorkspaceRoutes(ctx) {
           workspaces.push({
             workspaceId: id,
             title: typeof workspace.title === 'string' ? workspace.title : '',
-            path: typeof workspace.path === 'string' ? workspace.path : '',
+            path: workspacePath(registry, workspace, msg => warn(id + '：' + msg)),
             // 这里**不再给 sessionCount**：注册表原始 sessionIds.length 含归档与子代理，
             // 与界面口径不同（曾显示 24 而实际只列 10）。会话数由 overview 端点
             // 按过滤后的 sessions 现算（见该端点里的 countByWorkspace）。
@@ -4092,7 +3817,8 @@ function registerWorkspaceRoutes(ctx) {
         }
         try {
           const config = await loadConfig()
-          const wsView = await workspaceView()
+          const snapshot = { members: [] }
+          const wsView = await workspaceView(snapshot)
           // 清单口径与侧栏一致：注册表成员 − 归档 − 子代理会话。
           // 默认不读标题（那一步要折叠每个会话的事件流，很慢）；
           // 客户端先渲染主体，再带 titles=1 单独补一次。
@@ -4104,7 +3830,7 @@ function registerWorkspaceRoutes(ctx) {
               return false
             }
           })()
-          const listed = await listSessionsForOverview(ctx, config, withTitles)
+          const listed = await listSessionsForOverview(ctx, config, snapshot, withTitles)
           const sessions = listed.sessions
 
           // 「N 个会话」必须与下面真正列出的会话数一致。
@@ -4279,7 +4005,7 @@ function registerSessionScopeRoutes(ctx) {
     const sessionScopeView = async (sessionId) => {
       const config = await loadConfig()
       const override = await loadSessionOverride(sessionId)
-      const workspaceId = sessionWorkspaceIndex.get(String(sessionId)) || null
+      const workspaceId = sessionWorkspaceIndex.get(normalizeSessionId(sessionId)) || null
       const resolved = configForScope(config, null, workspaceId, override)
 
       // 生效人设名：走与真实装配**同一条路径**，否则 tab 上显示的与模型拿到的不一致。
@@ -4523,11 +4249,8 @@ async function planSessionGc(ctx) {
   } else {
     try {
       const listed = await persistence.list()
-      stored = new Set(
-        (Array.isArray(listed) ? listed : [])
-          .map((item) => (item && item.id !== undefined ? String(item.id) : ''))
-          .filter((id) => id !== '')
-      )
+      if (!Array.isArray(listed)) throw new Error('无法识别持久化列表')
+      stored = new Set(listed.map(storedId))
     } catch (err) {
       persistenceProblem = `列出会话失败：${String((err && err.message) || err)}；本轮不做任何判定`
     }
@@ -4587,7 +4310,7 @@ async function planSessionGc(ctx) {
 
     const decision = decideSessionScopeFate({
       orphan: parsedDoc.orphan,
-      presentOnDisk: scanComplete ? stored.has(sessionId) : false,
+      presentOnDisk: scanComplete ? stored.has(normalizeSessionId(sessionId)) : false,
       scanComplete,
       now
     })
@@ -5281,7 +5004,7 @@ function registerSystemPrompt(ctx) {
           // 快照必须**整体**使用：连同索引一起，本轮只取一次。
           // sessionId 走索引拿 workspaceId；拿不到就让 configForScope 回退到 cwd。
           const sessionId = sessionIdOfAgent(agent)
-          const workspaceId = sessionId === null ? null : (sessionWorkspaceIndex.get(sessionId) || null)
+          const workspaceId = sessionId === null ? null : (sessionWorkspaceIndex.get(normalizeSessionId(sessionId)) || null)
           // 会话层覆盖走**内存缓存**（同步），未命中时它会在后台排一次读盘，
           // 本轮按上层配置走 —— 下一轮生效。装配里绝不能 await。
           const sessionOverride = sessionOverridesOrNull(sessionId)
@@ -5927,6 +5650,17 @@ export async function apply(ctx) {
   registerSystemPrompt(ctx)
   registerTools(ctx)
   registerWorkspaceIndex(ctx)
+  // Per-agent delivery state must not leak into a reopened handle. Keep
+  // persisted overrides and quote bindings, which belong to the session.
+  ctx.on('agent/disposed', ({ agent }) => {
+    const id = sessionIdOfAgent(agent)
+    if (id === null) return
+    lastInjectedPrompt.delete(id)
+    lastAssembledPersona.delete(id)
+    for (let i = pendingSubagentPersonas.length - 1; i >= 0; i--) {
+      if (pendingSubagentPersonas[i].parentSession === id) pendingSubagentPersonas.splice(i, 1)
+    }
+  })
 }
 
 export { name }

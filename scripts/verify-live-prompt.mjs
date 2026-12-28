@@ -16,7 +16,7 @@
  * 三层证据：
  *   A 真实服务 —— 真实 `SystemPrompt` + 真实 Cordis Context：`assemble()` 每次
  *      调用都重新求值函数式 `text`（无缓存、不需要重新注册）；
- *   B 真实投影 —— 原样切片 `dsh-agent-loop` 的 `SystemPromptProjection`：
+ *   B 真实投影 —— 新版用 SystemPrompt.systemUpdates 和宿主 reducer，旧版原样切片 `dsh-agent-loop` 的 `SystemPromptProjection`：
  *      文本变化才提交新的 system 快照，相等则不提交（不堆消息）；
  *   C 源文本契约 —— `preStep` 每个 step 都调 `assemble`、`assemble` 对函数式
  *      text 不舍缓存。
@@ -172,13 +172,8 @@ async function partA(SystemPrompt, renderPrompt, Context, opts = {}) {
   const push = (name, ok, detail) => results.push({ name, ok, detail })
 
   const root = new Context()
-  const service = new SystemPrompt(root, {
-    includeHarnessIdentity: true,
-    includeRuntimeContext: true,
-    personaPrefix: '',
-    personaSuffix: '',
-    toolOrder: undefined
-  })
+  // 由宿主 schema 包装 volatile 字段。0.2 用字面值，0.3 和 0.4 按字段返回 getter。
+  const service = new SystemPrompt(root, SystemPrompt.Config({}))
 
   let backing = 'AAA'
   // interpolate: false —— 与 dsh-soul 的注册完全一致（R1）
@@ -309,6 +304,47 @@ function partB(build, opts = {}) {
 
 // ==================== 主流程 ====================
 
+// 0.3+ replaced the whole-prompt projection with section admissions. Let the
+// installed service register and reduce its own projection, including notices.
+async function verifyAdmissions(SystemPrompt, { Context, Service }) {
+  const ctx = new Context()
+  let definition, state
+  ctx.provide('sessionProjections', {
+    register(d) {
+      definition = d
+      state = d.init()
+      return { stateOf: () => state }
+    }
+  })
+  const service = new SystemPrompt(ctx, SystemPrompt.Config({ includeHarnessIdentity: false }))
+  await service[Service.init]()
+  const session = { surface: { nodes: [], systemNodes: [] } }
+  let text
+  service.section({ name: 'soul:persona', order: 0, interpolate: false, text: () => text })
+  const step = async (value, retry = false) => {
+    text = value
+    const updates = (await service.assemble({ session })).systemUpdates(retry)
+    for (const update of updates) {
+      state = definition.apply(state, { type: 'system/message', data: update })
+      session.surface.nodes.push(session.surface.nodes.length)
+    }
+    return updates
+  }
+  const initial = await step('AAA')
+  record('B1 首次提交', initial.length === 1 && initial[0].message.content[0].text === 'AAA')
+  const changed = await step('BBB')
+  record('B2 替换时带新文本与替换通知', changed.length === 1 &&
+    changed[0].message.content.at(-1).text === 'BBB' && changed[0].message.source.sections[0].noticeIndex.length > 0)
+  record('B3 追加快照', changed[0]?.intent.surfaceOp === 'append')
+  record('B4 相同文本不重复提交', (await step('BBB')).length === 0)
+  const cleared = await step('')
+  record('B5 清空时撤销原指令', cleared.length === 1 && cleared[0].message.content.at(-1).text === '' &&
+    cleared[0].message.source.sections[0].noticeIndex.length > 0)
+  record('B6 空文本不重复撤销', (await step('')).length === 0)
+  record('B7 重试时不重复装配变更', (await step('CCC', true)).length === 0)
+  record('B8 下一正常轮恢复提交', (await step('CCC'))[0]?.message.content.at(-1).text === 'CCC')
+}
+
 async function main() {
   console.log('dsh-soul — 宿主实现层等价性回归（改配置 → 下一轮生效）')
   console.log('')
@@ -374,10 +410,12 @@ async function main() {
   )
 
   console.log('')
-  console.log('B 切片 SystemPromptProjection（dsh-agent-loop）')
+  console.log('B 宿主系统提示词投影')
   let baseB = null
   if (!loopEntry) {
     console.log('  ⚠ 未定位到 @deepseek-ai/dsh-agent-loop，B 层跳过 —— 本次运行将因断言数不足被判为不可信')
+  } else if (typeof sp.SystemPrompt.prototype.systemUpdates === 'function') {
+    await verifyAdmissions(sp.SystemPrompt, cordis)
   } else {
     const loopSource = readFileSync(loopEntry, 'utf8')
     const src = sliceProjection(loopSource)
@@ -423,7 +461,9 @@ async function main() {
     )
     record(
       'C4 preStep 在组装后调用 renderPrompt / project 链路（文本变化会被提交）',
-      Boolean(preStep) && /renderContextSections|renderPrompt/.test(loopSource.slice(loopSource.indexOf(preStep[0]) + preStep[0].length)),
+      Boolean(preStep) && (typeof sp.SystemPrompt.prototype.systemUpdates === 'function'
+        ? /assembly\.systemUpdates\(/.test(loopSource) && /renderContextSections/.test(preStep[0])
+        : /renderContextSections|renderPrompt/.test(loopSource.slice(loopSource.indexOf(preStep[0]) + preStep[0].length))),
       'preStep 之后未见渲染/投影链路'
     )
   }

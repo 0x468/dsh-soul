@@ -26,7 +26,7 @@
  * 用法：node scripts/verify-e2e-prompt.mjs
  * 退出码：0 = 通过；1 = 存在失败项。
  */
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs'
 import { createHash } from 'node:crypto'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
@@ -42,7 +42,7 @@ import { PROFILE_FIELDS, PERSONA_FIELDS } from '../lib/config.mjs'
 // 会随用例增减漂移，这里不重新抄一遍 —— 真值由 assertCount 在跑完后对账）。
 // 本轮 +6：S11–S16 读的是**注入通道**收到的文本与显示侧报出的名字（S1–S6 只读装配
 // 通道，而这两条通道曾经用不同的解析函数，只测一条就等于没测）。
-const EXPECTED_ASSERTIONS = 152
+const EXPECTED_ASSERTIONS = 171
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 const PKG_DIR = resolve(HERE, '..')
@@ -226,7 +226,10 @@ function makeCtx(agentSpecs) {
     effect(callback) {
       return callback()
     },
-    on() {},
+    on(name, handler) {
+      if (name === 'domain/changed') state.changed = handler
+      if (name === 'agent/disposed') state.disposed = handler
+    },
     emit() {}
   }
 
@@ -1603,6 +1606,78 @@ async function scopeScenario(entry) {
       JSON.stringify({ status: bindingsView.status, row: nocwdRow })
     )
 
+    // 0.4 membership is independent of cwd. Exercise the installed route and
+    // section together, including a move while both workspaces have the same title.
+    const registry = ctx.get('workspaceRegistry')
+    const persistence = ctx.get('sessionPersistence')
+    const pathOf = (env) => {
+      if (env === 'broken') throw new Error('missing environment')
+      return env === 'empty' ? '' : dirA
+    }
+    registry.environments = { mainDirectory: pathOf }
+    registry.archivedSessionIds = ['session-arch']
+    ctx.state.workspaces = [
+      { id: 'ws_strict', title: '同名', defaultEnvironmentId: 'one', sessionIds: ['sess-ws', 'arch', 'child'] },
+      { id: 'ws_min', title: '同名', defaultEnvironmentId: 'two', sessionIds: ['session-sess-none', 'sess-cwd'] },
+      { id: 'missing', defaultEnvironmentId: 'broken', sessionIds: ['pathless'] },
+      { id: 'empty', defaultEnvironmentId: 'empty', sessionIds: [] },
+      { id: 'old', path: 'C:\\work\\项目', sessionIds: ['legacy'] },
+      { id: 'bad', get sessionIds() { throw new Error('unavailable') } }
+    ]
+    ctx.provide('sessionQuery', { listSessions: async () => [
+      { header: { id: 'child', origin: 'subagent', parentSession: 'sess-ws' } },
+      { header: { id: 'legacy', parentSession: 'fork-source' } }
+    ] })
+    const rows = ['sess-ws', 'sess-none', 'sess-cwd'].map((id, i) => {
+      const path = join(i === 1 ? dirA : dirB, id + '.jsonl')
+      writeFileSync(path, '{"type":"user/message"}\n')
+      utimesSync(path, 100 + i, 100 + i)
+      return { header: { id }, location: { kind: 'jsonl', path } }
+    })
+    persistence.list = async () => rows
+    ctx.state.changed()
+    const overview = async () => (await callRoute(ctx, '/api/soul/overview', null, 'GET')).body
+    const view = await overview()
+    const ws = id => view.workspaces.find(w => w.workspaceId === id)
+    const row = id => view.sessions.find(s => s.id === id)
+    push('V1 同名同主目录各自保留', ws('ws_strict').path === dirA && ws('ws_min').path === dirA && view.workspaces.length === 6)
+    push('V2 单个环境异常不阻断列表，成员仍可见', view.indexProblem === null && ws('missing').path === '' && row('pathless')?.workspaceId === 'missing')
+    push('V3 旧版 Windows 目录原样展示', ws('old').path === 'C:\\work\\项目')
+    push('V4 空目录、空工作区不伪造活动', ws('empty').path === '' && ws('empty').sessionCount === 0 && ws('empty').lastActiveAt === null)
+    push('V5 不同目录的成员按 ID 聚合', ws('ws_min').lastActiveAt === 102000 && row('session-sess-none').lastActiveAt === 101000)
+    push('V6 共享目录不会串用最近活动', ws('ws_strict').lastActiveAt === 100000 && row('sess-ws').lastActiveAt === 100000)
+    push('V7 归档和子代理排除，主会话 fork 保留', !row('arch') && !row('child') && !!row('legacy'))
+    push('V8 会话数与过滤后清单一致', view.sessions.length === 5 && view.workspaces.every(w =>
+      w.sessionCount === view.sessions.filter(s => s.workspaceId === w.workspaceId).length))
+    push('V9 新工作区绑定相互隔离', promptFor(ctx, 'sess-none').includes('高效干练') && !promptFor(ctx, 'sess-none').includes('安全优先'))
+    push('V10 会话优先级高于工作区', promptFor(ctx, 'sess-ws').includes('幽默风趣') && promptFor(ctx, 'sess-ws').includes('安全优先'))
+    ctx.state.workspaces[1].sessionIds = ['sess-cwd']
+    ctx.state.workspaces[0].sessionIds.push('session-sess-none')
+    ctx.state.changed()
+    push('V11 移动事件立即刷新索引', promptFor(ctx, 'sess-none').includes('安全优先'))
+    delete registry.environments
+    const missing = await overview()
+    push('V12 无环境服务时仍可列出所有会话', missing.sessions.length === 5 && missing.workspaces[0].path === '')
+    const gc = async () => (await callRoute(ctx, '/api/soul/session-scope/gc', {}, 'POST')).body
+    const plan = await gc()
+    push('V13 持久化 header.id 保护现存覆盖', plan.scanComplete && plan.entries.some(e => e.sessionId === 'sess-ws' && e.action === 'keep'))
+    persistence.list = async () => [{ header: {} }]
+    push('V14 不可识别的记录阻止回收', (await gc()).scanComplete === false)
+    persistence.list = async () => [{ header: { id: 'sess-ws' }, location: { kind: 'sqlite', path: rows[0].location.path } }]
+    const sqlite = await overview()
+    push('V15 共享数据库时间不作为会话时间', sqlite.sessions.every(s => s.lastActiveAt === null && !s.blank))
+    push('V16 缺少环境 ID 的成员可见', !ws('bad').path && !!row('legacy') && ws('old').lastActiveAt === null)
+
+    ctx.provide('sessionProjections', { getProjectionsFromCache: () => ({ values: {
+      sessionListMetadata: { lastPromptAt: 9000, blank: false }
+    } }) })
+    ctx.provide('sessions', { get: id => id === 'sess-cwd' ? { header: { id, createdAt: 2000 } } : undefined })
+    ctx.get('sessionQuery').getListMetadata = () => ({ blank: true, lastPromptAt: null })
+    const projected = await overview()
+    push('V17 冷会话优先使用宿主投影', projected.sessions.find(s => s.id === 'sess-ws').lastActiveAt === 9000)
+    const live = projected.sessions.find(s => s.id === 'sess-cwd')
+    push('V18 活动会话使用真实创建时间与空白标记', live.blank && live.lastActiveAt === 2000)
+
     // enabled：全局关掉后，任何层都不能把它打开
     writeFileSync(configFile, JSON.stringify({
       enabled: false,
@@ -2245,6 +2320,11 @@ async function subagentToolScenario(entry) {
       !textForked.includes('不该被 fork 领走'),
       JSON.stringify(textForked.slice(0, 90))
     )
+
+    ctx.state.disposed({ agent: { id: 'main-1' } })
+    const reopened = { ...newborn, id: 'sub-reopened' }
+    push('S34 父代理释放后清理未领取的排队人设',
+      !section.text({ agent: reopened }).includes('不该被 fork 领走'))
 
     // —— 归属校验的 fail-closed 语义（源码纹章）——
     //

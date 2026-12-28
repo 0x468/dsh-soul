@@ -362,6 +362,7 @@ check('migrateConfig：personas 归一化透传，缺省时保持缺席；确认
 
 console.log('特质：表格 / 回复长度')
 
+const workspaceHost = readFileSync(new URL('../lib/workspace-host.mjs', import.meta.url), 'utf8')
 const indexSource = readFileSync(new URL('../index.mjs', import.meta.url), 'utf8')
 
 // 俄语文案表自 0.14.0 起在独立模块里（vendored 的 PROMPT_TEXT / COMMAND_MESSAGES 仍是
@@ -3958,7 +3959,7 @@ check('工作区绑定：注入通道逐 agent 分层解析，不共用一份全
   // 分层不是摆设：workspaceId 必须真的来自索引，否则参数永远传 null、上一条断言照样过。
   assert.match(
     loop,
-    /sessionWorkspaceIndex\.get\(sessionId\)/,
+    /sessionWorkspaceIndex\.get\(normalizeSessionId\(sessionId\)\)/,
     'workspaceId 必须来自 sessionId → workspaceId 索引（与装配通道同源），不得留空'
   )
   // 反证：循环外不得再有 compilePrompt（否则那份文本会被复用给所有会话）
@@ -4052,7 +4053,7 @@ check('0.9.0-b 工作区层：sessionId → workspaceId 索引接入，且失败
   const opts = stripComments(extractObject(indexSource, 'spCtx.systemPrompt.section('))
   assert.match(
     opts,
-    /sessionWorkspaceIndex\.get\(sessionId\)/,
+    /sessionWorkspaceIndex\.get\(normalizeSessionId\(sessionId\)\)/,
     '装配时必须查 sessionWorkspaceIndex —— 否则工作区层永远命中不到'
   )
   assert.match(
@@ -4842,7 +4843,7 @@ check('0.9.0-c 会话层：装配走内存缓存，回收只认 sessionPersisten
   assert.match(gc, /scanComplete/, '必须计算本轮扫描是否完整')
   assert.match(
     gc,
-    /presentOnDisk: scanComplete \? stored\.has\(sessionId\) : false/,
+    /presentOnDisk: scanComplete \? stored\.has\(normalizeSessionId\(sessionId\)\) : false/,
     '扫描不完整时 presentOnDisk 必须为 false，让状态机走「不做判定」分支'
   )
   // 反向：扫描不完整时绝不能写孤儿标记（否则一次临时故障会把所有条目刷上时间）
@@ -5075,7 +5076,7 @@ check('工作区绑定只读视图：失效条目标注、sessions 走与会话�
   // 而是复用上面那次分层解析的结果 —— 下面的 0 处红线兜住这条。
   assert.match(
     sessions,
-    /const workspaceId = id === null \? null : \(wsOfSession\.get\(String\(id\)\) \|\| null\)/,
+    /const workspaceId = id === null \? null : \(wsOfSession\.get\(normalizeSessionId\(id\)\) \|\| null\)/,
     'workspaceId 必须在分支之前就取好（装配按它解析，展示侧不能只在有 cwd 时才带上）'
   )
   // ★ 光「算了」还不够，还得**回报出去**：sessions[].persona 是设置页回答「我这个项目
@@ -5231,15 +5232,17 @@ check('总览会话口径与侧栏一致：注册表成员 − 归档 − 子代
   const fn = extractObject(indexSource, 'async function listSessionsForOverview')
   assert.ok(fn !== '', '找不到 listSessionsForOverview')
   // 成员来自注册表，不是扫磁盘目录
-  assert.match(fn, /ws\.sessionIds/, '会话成员应来自工作区注册表的 sessionIds')
+  assert.match(indexSource, /members = workspaceMembers\(listed, warn\)/)
+  assert.match(fn, /members\.filter/)
+  assert.match(workspaceHost, /ws\.sessionIds/, '会话成员应来自工作区注册表的 sessionIds')
   assert.equal(/readdirSync\(sessionsRoot/.test(fn), false, '不得再扫磁盘目录当成员来源（会把孤儿与归档目录算进来）')
   // 归档过滤 + 子代理过滤都必须存在，且依据来自各自的权威来源
   assert.match(fn, /readArchivedSessionIds\(/, '必须排除归档会话')
   assert.match(fn, /readChildSessionIds\(/, '必须排除子代理会话（侧栏不单独列它们）')
   // 光「调用了」不够 —— 必须真的拿结果去过滤。否则删掉过滤那一行断言照样绿
   // （实测过：只查调用时，把 `if (archived.has(norm)) continue` 删掉，断言仍然通过）。
-  assert.match(fn, /archived\.has\(norm\)/, '归档集合必须真的参与过滤，不能只读不用')
-  assert.match(fn, /childIds\.has\(norm\)/, '子代理集合必须真的参与过滤，不能只读不用')
+  assert.match(fn, /!archived\?\.has\(s\.norm\)/, '归档集合必须真的参与过滤，不能只读不用')
+  assert.match(fn, /!childIds\?\.has\(s\.norm\)/, '子代理集合必须真的参与过滤，不能只读不用')
   const arch = extractObject(indexSource, 'function readArchivedSessionIds')
   assert.ok(arch !== '', '找不到 readArchivedSessionIds')
   assert.match(arch, /archivedSessionIds/, '归档集合来自 storages/workspace.json 的 archivedSessionIds')
@@ -5249,7 +5252,7 @@ check('总览会话口径与侧栏一致：注册表成员 − 归档 − 子代
   assert.match(kids, /listSessions\(/, '子代理判据来自 sessionQuery.listSessions() 的 header')
   assert.match(kids, /parent/, '按 header 的父级字段判断是不是子代理会话')
   // 名字归一：磁盘两种形式（带/不带 session- 前缀），不归一会把同一会话数成两个
-  assert.match(indexSource, /function normalizeSessionId/, '必须有会话 id 归一函数')
+  assert.match(workspaceHost, /function normalizeSessionId/, '必须有会话 id 归一函数')
   assert.match(fn, /normalizeSessionId\(/, '清单必须用归一后的 id 比较')
   // 降级必须如实回报，不能假装过滤成功
   assert.match(fn, /filtersApplied/, '要回报哪几层过滤真的生效')
@@ -5267,7 +5270,7 @@ check('总览的两个慢点都有兜底：标题限时、sidecar 读盘可短�
   // 清单默认不读标题（两阶段的关键）
   const fn = extractObject(indexSource, 'async function listSessionsForOverview')
   // extractObject 抽的是函数体，不含签名行 —— 签名要在 indexSource 上匹配。
-  assert.match(indexSource, /async function listSessionsForOverview\(ctx, config, withTitles = false\)/, '标题必须是可选项且默认关闭')
+  assert.match(indexSource, /async function listSessionsForOverview\(ctx, config, snapshot, withTitles = false\)/, '标题必须是可选项且默认关闭')
   assert.match(fn, /if \(withTitles\)/, '不读标题时整段跳过，而不是读了再丢弃')
   // sidecar 读盘短路：已知无覆盖就不读
   const load = extractObject(indexSource, 'async function loadSessionOverride')
@@ -5316,7 +5319,9 @@ check('空会话判据：逐帧解压找消息事件，不得用文件大小近�
   // 缓存必须参与：判空是逐帧解压，34 个会话 ~400ms，不缓存就会在首屏卡一下
   assert.match(fn, /blankSessionCache\.has\(cacheKey\)/, '判空结果必须缓存（否则首屏慢）')
   assert.match(fn, /blankSessionCache\.set\(cacheKey/, '算出的结论要写回缓存')
-  assert.match(fn, /statSync\(file\)\.mtimeMs/, '缓存键要含 mtime，日志追加后自动失效')
+  assert.match(workspaceHost, /ms = stat\.mtimeMs/)
+  assert.match(indexSource, /looksLikeBlankSession\(artifact\.file, s\.norm, artifact\.ms\)/)
+  assert.match(fn, /cacheKey = .* \+ ms/, '缓存键要含 mtime，日志追加后自动失效')
   assert.match(indexSource, /ensureBlankCacheLoaded\(/, '缓存要落盘，否则重启后首次仍慢')
   assert.match(indexSource, /persistBlankCache\(/, '缓存要能写回磁盘')
   // 消息判据：必须是 user/message 或 assistant/message 事件类型
