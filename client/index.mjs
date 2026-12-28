@@ -65,7 +65,7 @@ window.__ModuleLoader__.load({
     // -------------------------------------------------------------------------
 
     const NS = 'soul'
-    const VERSION = '0.17.0'
+    const VERSION = '0.17.1'
 
     // -------------------------------------------------------------------------
     // UI-локаль и ru-представление встроенных пресетов (t26)
@@ -7496,7 +7496,7 @@ window.__ModuleLoader__.load({
         })
 
         return e('div', { className: 'soul-ws-list' }, ...sorted.map((ws) => {
-          const title = ws.title || ws.path
+          const title = ws.title || ws.path || ws.workspaceId
           const armed = pendingUnbind === ws.workspaceId
           const isPicking = picking === ws.workspaceId
           return e('div', {
@@ -9408,7 +9408,7 @@ window.__ModuleLoader__.load({
             }, t('ov.fix')),
             e('span', { className: 'soul-ov-ws-count' },
               t('ov.sessionsCount', { count: w.sessionCount })),
-            e('span', { className: 'soul-ov-ws-active' }, activeAgoText(w.lastActiveAt, t))
+            e('span', { className: 'soul-ov-ws-active' }, w.sessionCount > 0 && w.lastActiveAt == null ? '—' : activeAgoText(w.lastActiveAt, t))
           ),
           // 就地改绑区：预设列表。与工作区人设页同一套交互（点一下就提交），
           // 但样式走总览自己的类名，避免两个页面的 CSS 互相牵连。
