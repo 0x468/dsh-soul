@@ -141,11 +141,15 @@ The plugin ships no DSH runtime packages; the host provides them all. DSH valida
 
 | Package | Range |
 | --- | --- |
-| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.3.0-0` |
-| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.3.0-0` |
+| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.5.0-0` |
+| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.5.0-0` |
 | `@deepseek-ai/cordis` | `^4.0.1 \|\| ^4.0.5-alpha.1` |
 
-So DSH **0.1.x and 0.2.x** are supported, prereleases included. Run `npm run verify:compat` to check the declaration against your environment.
+v0.17.1 keeps the existing minimum versions and admits DSH through 0.4.x, including prereleases. The strict suite ran against 0.2.2-rc.5, 0.3.0-rc.5 and 0.4.0-rc.1. Version admission alone does not verify behavior. We did not retest 0.1.x.
+
+Workspace IDs and registry membership determine scope across directories. The displayed path comes from the default environment on 0.4 or `workspace.path` on older hosts. Missing paths, shared directories and duplicate titles do not merge bindings or hide sessions. Activity uses host session metadata, falling back to per-session JSONL modification times. SQLite activity stays unknown without metadata.
+
+For offline installation, keep the archive and run `dsh plugin --profile web add --offline ".\dsh-soul-0.17.1.tgz"` using your actual profile. Restart DSH and reload the page. To revert the plugin, repeat with the previous compatible archive. Back up DSH_HOME before upgrading the host. Older hosts cannot read workspace storage v3.
 
 If DSH reports "dsh-soul@x.y.z is incompatible with DSH a.b.c", the plugin predates that DSH version — updating it is enough:
 

@@ -73,17 +73,23 @@ peerDependencies（DSH 在装载插件前校验，**比较对象是 DSH 运行�
 
 | 包 | 范围 | DSH 是否校验 |
 | --- | --- | --- |
-| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.3.0-0` | 是 |
-| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.3.0-0` | 是 |
+| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.5.0-0` | 是 |
+| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.5.0-0` | 是 |
 | `@deepseek-ai/cordis` | `^4.0.1 \|\| ^4.0.5-alpha.1` | 否（名称不以 `@deepseek-ai/dsh-` 开头，不参与判定） |
 
-即支持 DSH **0.1.x 与 0.2.x**（含 prerelease）。DSH 进入 0.3.x 线后需重新评估再放宽，流程见 `PUBLISHING.md`。
+保留最低版本，上限覆盖 DSH 0.4.x。
 
 用 `npm run verify:compat` 可在升级 DSH 后一条命令确认声明是否仍然成立（见 `DEBUGGING.md` 第四节）；`npm run verify:host` / `npm run verify:e2e` 另可确认「改配置 → 下一轮生效」这条链路在升级后依然成立。
 
 ---
 
 ## 版本历史
+
+### v0.17.1
+
+- 支持 DSH 0.4.0-rc.1 的多目录工作区。展示路径与会话归属分开，按会话 ID 查询活动，不再把共享目录的最新文件算给某一个工作区。
+- 优先读取宿主归档状态及会话元数据。回收会话覆盖时识别 `header.id`，遇到异常记录中止判定。无需迁移插件配置。
+- 补充跨版本装载边界、分段提示词更新、工作区归属与子代理释放回归。
 
 ### v0.17.0（2026-12-14）
 

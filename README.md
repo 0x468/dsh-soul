@@ -139,11 +139,21 @@ dsh plugin --profile <profile> update dsh-soul
 
 | 包 | 范围 |
 | --- | --- |
-| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.3.0-0` |
-| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.3.0-0` |
+| `@deepseek-ai/dsh-llm` | `>=0.1.1-rc.2 <0.5.0-0` |
+| `@deepseek-ai/dsh-tools` | `>=0.1.0-rc.6 <0.5.0-0` |
 | `@deepseek-ai/cordis` | `^4.0.1 \|\| ^4.0.5-alpha.1` |
 
-即支持 DSH **0.1.x 与 0.2.x**（含 prerelease 版本）。可用 `npm run verify:compat` 在当前环境确认声明是否成立。
+v0.17.1 保留原最低版本，支持到 DSH 0.4.x（含预发布版）。使用 0.2.2-rc.5、0.3.0-rc.5 和 0.4.0-rc.1 的宿主包运行了 `npm run verify:strict`。版本范围仅决定能否装载。0.1.x 未在本轮复测。
+
+多目录工作区按工作区 ID 和注册表中的会话成员绑定。0.4 从默认环境读取展示用主目录，旧版读 `workspace.path`。同名或共享目录不会合并绑定，路径缺失时仍列出成员。活动时间优先使用宿主会话投影，缺失时回退到宿主提供的独立 JSONL 文件修改时间。SQLite 无可用投影时显示未知，不取整库时间。
+
+离线安装示例（将 web 替换为实际配置名，保留本地压缩包）：
+
+```powershell
+dsh plugin --profile web add --offline ".\dsh-soul-0.17.1.tgz"
+```
+
+完全退出并重启 DSH，刷新页面。回滚插件时用原安装包重复该命令。升级 DSH 前应备份整个 DSH_HOME，旧宿主无法直接读取新版工作区域 v3。
 
 若 DSH 提示「dsh-soul@x.y.z 与 DSH a.b.c 不兼容」，说明插件版本早于该 DSH 版本，升级插件即可：
 
